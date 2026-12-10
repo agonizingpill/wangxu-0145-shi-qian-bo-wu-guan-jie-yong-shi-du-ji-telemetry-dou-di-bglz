@@ -112,3 +112,6 @@ class RostersTests(BusinessCase):
         with self.assertRaises(BusinessError) as error:
             humidity_features.ingest(self.conn,{**request,'observed_at':'2026-12-10T09:45:00'},'operator')
         self.assertEqual(error.exception.code,'invalid_sample_time')
+        # 毫秒边界：交柜前 200 毫秒的读数不能错记到接手柜，带时区的亚秒时刻被完整保留。
+        boundary=humidity_features.epoch('2026-12-10T09:45:00.600+08:00')
+        self.assertEqual(boundary, humidity_features.epoch('2026-12-10T09:45:00+08:00')+600)

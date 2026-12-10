@@ -11,6 +11,8 @@
 | 湿度计跨柜借用单 | `logger-loan` | caretaker, start, stop, active | first_at, last_at, loan_state |
 | 在线特征契约 | `rh-contract` | request_version, expiry_minutes, quorum | source_protocol, value_origin |
 | 馆方保守读数值班配置 | `rh-roster` | reviewer, alternate_rh, max_disagreement_bp | conservative_rh, route |
+| 两柜合订交接车 | `book-cabinet-handover` | ref, first_loan, second_loan, trip | handover_at, giver_loan, receiver_loan |
+| 借单认领交接车 | `inspect-cabinet-handover` | loan | handover_at, claimed_role |
 
 首次启动需要 Python 3.11.2，无需安装依赖。数据库默认写到 `data/service.sqlite3`。
 
@@ -40,3 +42,12 @@ python3 -m app call read-cabinet-humidity --body '{"roster": "preservation-jade"
 ```
 
 确认数据的在线传播时，查询 `inspect-rh` 可读取持久化回执。
+
+## 交接车与读数认领
+
+两台展柜共用一台湿度记录器且申请时段重叠时，先 `book-cabinet-handover` 合订一趟交接车：早车/晚车都在整秒后 800 毫秒到柜（`handover_at` 为纪元毫秒）。交柜前读数归交出柜（`[first_at, handover_at)`），交柜当刻起归接手柜（`[handover_at, last_at)`）；未合订的重叠时刻样本两边退回。两张借单调 `inspect-cabinet-handover` 返回同一趟车，重复或并发合订不另派车次。
+
+```sh
+python3 -m app call book-cabinet-handover --body '{"ref":"trip-jade-silk","first_loan":"loan-jade","second_loan":"loan-silk","trip":"early"}'
+python3 -m app call inspect-cabinet-handover --body '{"loan":"loan-silk"}'
+```

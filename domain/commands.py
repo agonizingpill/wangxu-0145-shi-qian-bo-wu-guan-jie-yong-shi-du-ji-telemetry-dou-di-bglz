@@ -1,5 +1,5 @@
 """CLI and HTTP command table for 湿签 · 博物馆借用湿度计遥测兜底."""
-from domain import cabinets, loggers, loans, schemas, rosters
+from domain import cabinets, handovers, loggers, loans, schemas, rosters
 
 ALL = ("viewer", "operator", "admin")
 TEAM = ("operator", "admin")
@@ -68,3 +68,10 @@ NO_REPLAY = NO_REPLAY | {'read-cabinet-humidity'}
 
 OPERATIONS['record-humidity-sample'] = (humidity_features.ingest, TEAM)
 NO_REPLAY = NO_REPLAY | {'record-humidity-sample'}
+
+
+# 两柜合订交接车：登记是确定性幂等写入，查询按借单认领同一趟车。
+OPERATIONS['book-cabinet-handover'] = (handovers.book, TEAM)
+OPERATIONS['inspect-cabinet-handover'] = (handovers.inspect, ALL)
+OPERATIONS['list-cabinet-handover'] = (handovers.available, ALL)
+NO_REPLAY = NO_REPLAY | {'inspect-cabinet-handover', 'list-cabinet-handover'}

@@ -3,11 +3,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from statistics import median
 
-from domain import cabinets, loans, loggers, rosters, schemas
+from domain import cabinets, loans, loggers, rosters, schemas, handovers
 from domain.contract import require_int, require_text
 from runtime.errors import BusinessError
 
 UNITS={1:('pct',100),2:('bp',1),3:('ppm',0.01)}
+MILLISECONDS = 1000
 
 
 @dataclass(frozen=True)
@@ -20,10 +21,11 @@ class Context:
 
 
 def epoch(raw):
+    """Parse a zoned ISO timestamp into epoch milliseconds; second precision still accepted."""
     try:
         value=datetime.fromisoformat(raw)
         if value.utcoffset() is not None:
-            return int(value.timestamp())
+            return int(value.timestamp()*MILLISECONDS)
     except (ValueError,OSError,OverflowError):
         pass
     return None
@@ -42,11 +44,36 @@ def at_loan(conn, roster_ref):
     return Context(cabinet,loan,logger,schema,roster)
 
 
-def overlaps_reloan(conn, context, moment):
+def handover_bounds(conn, context):
+    """Return the half-open interval [lower, upper) this loan may claim, in epoch milliseconds."""
+    lower = context.loan['first_at'] * MILLISECONDS
+    upper = context.loan['last_at'] * MILLISECONDS
+    trip = handovers.current_for_loan(conn, context.loan['ref'])
+    if trip is not None:
+        if trip['giver_loan'] == context.loan['ref']:
+            # 交柜前的读数归甲柜：[first_at, handover_at)
+            upper = min(upper, trip['handover_at'])
+        else:
+            # 交柜当刻起归乙柜：[handover_at, last_at)
+            lower = max(lower, trip['handover_at'])
+    return lower, upper
+
+
+def overlaps_reloan(conn, context, stamp_ms):
+    """A raw overlap is ambiguous unless the two loans have booked the shared handover trip."""
+    stamp_second = stamp_ms // MILLISECONDS
+    own_trip = handovers.current_for_loan(conn, context.loan['ref'])
     overlapping=conn.execute('''SELECT ref FROM loans_current WHERE loggers_ref=? AND first_at<=? AND last_at>?
         AND cabinets_ref!=? AND active=1 AND withdrawn=0''',
-       (context.logger['ref'],moment,moment,context.cabinet['ref']))
-    return any(loans.read_live(conn,row['ref']) is not None for row in overlapping)
+       (context.logger['ref'],stamp_second,stamp_second,context.cabinet['ref']))
+    for row in overlapping:
+        if loans.read_live(conn,row['ref']) is None:
+            continue
+        other_trip = handovers.current_for_loan(conn, row['ref'])
+        shared = own_trip is not None and other_trip is not None and other_trip['ref'] == own_trip['ref']
+        if not shared:
+            return True
+    return False
 
 
 def ingest(conn,body,role):
@@ -60,8 +87,10 @@ def ingest(conn,body,role):
     context=at_loan(conn,desk)
     if stamp is None:
         raise BusinessError('Telemetry timestamp requires a timezone',400,code='invalid_sample_time')
-    if (context is None or context.logger['ref']!=device or context.cabinet['ref']!=cabinet
-            or not context.loan['first_at']<=stamp<context.loan['last_at'] or overlaps_reloan(conn,context,stamp)):
+    if context is None or context.logger['ref']!=device or context.cabinet['ref']!=cabinet:
+        raise BusinessError('Reading does not belong to a unique active cabinet loan',code='loan_mismatch')
+    lower, upper = handover_bounds(conn, context)
+    if not lower <= stamp < upper or overlaps_reloan(conn,context,stamp):
         raise BusinessError('Reading does not belong to a unique active cabinet loan',code='loan_mismatch')
     expected,multiplier=UNITS[context.logger['protocol']]
     measured=raw*multiplier
@@ -80,7 +109,8 @@ def ingest(conn,body,role):
 
 def fallback(context,reason,count=0):
     return {'status':'fallback','reason':reason,'percent_rh':context.roster['conservative_rh'],
-            'quorum_observed':count,'decision':'manual_review','contract_version':context.schema['request_version']}
+            'decision':'manual_review','contract_version':context.schema['request_version'],
+            'quorum_observed':count}
 
 
 def online(conn,body,role):
@@ -92,15 +122,21 @@ def online(conn,body,role):
     context=at_loan(conn,key)
     if context is None:
         return {'status':'unavailable','reason':'inactive_conservation_loan'}
-    if not context.loan['first_at']<=as_of<context.loan['last_at'] or overlaps_reloan(conn,context,as_of):
+    lower_bounds, upper_bounds = handover_bounds(conn, context)
+    if not lower_bounds <= as_of < upper_bounds or overlaps_reloan(conn,context,as_of):
         return fallback(context,'ambiguous_or_inactive_assignment')
     if version!=context.schema['request_version']:
         return fallback(context,'contract_version_mismatch')
-    lower=max(context.loan['first_at'],as_of-context.schema['expiry_minutes']*60)
+    window_seconds=context.schema['expiry_minutes']*60
+    window_lower=as_of-window_seconds*MILLISECONDS
+    # 窗口被认领区间截断时直接采用区间起点（整秒或 .800），避免亚秒下界漏掉整秒样本。
+    lower = lower_bounds if window_lower < lower_bounds else window_lower
     rows=conn.execute('''SELECT observed_at,basis_points FROM humidity_samples
         WHERE loan=? AND loan_revision=? AND observed_at BETWEEN ? AND ? ORDER BY observed_at DESC,sample LIMIT 200''',
         (context.loan['ref'],context.loan['revision'],lower,as_of))
-    values={row['observed_at']:row['basis_points'] for row in rows if not overlaps_reloan(conn,context,row['observed_at'])}
+    values={row['observed_at']:row['basis_points'] for row in rows
+            if lower_bounds <= row['observed_at'] < upper_bounds
+            and not overlaps_reloan(conn,context,row['observed_at'])}
     if len(values)<context.schema['quorum']:
         return fallback(context,'insufficient_current_telemetry',len(values))
     if max(values.values())-min(values.values())>context.roster['max_disagreement_bp']:
